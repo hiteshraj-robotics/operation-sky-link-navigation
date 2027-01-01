@@ -1,48 +1,86 @@
-# Operation Sky Link — Vision-Only Autonomous Maze Navigation
+# Operation Sky Link
 
-After enrolling in **IEEE Robotrix 2025-26**, I revisited the *Operation Sky Link* problem statement independently to build and refine a complete vision-only navigation stack in CoppeliaSim. The controller guides a blind differential-drive rover (**Mole**) through a 15 m × 15 m maze using only the downward-facing camera of an overhead drone (**Hawk**).
+Vision-only autonomous maze navigation in CoppeliaSim — guiding a blind ground rover (**Mole**) through a 15 m × 15 m maze using only an overhead drone camera (**Hawk**). Built independently after enrolling in **IEEE Robotrix 2025-26** by revisiting the challenge problem statement.
 
-**Author:** Hitesh Rajpurohit
+![Event](https://img.shields.io/badge/Event-IEEE%20Robotrix%202025--26-E4E4E7?style=flat-square&labelColor=18181B)
+![Python](https://img.shields.io/badge/Python-3.x-E4E4E7?style=flat-square&labelColor=18181B&logo=python&logoColor=white)
+![OpenCV](https://img.shields.io/badge/OpenCV-Computer%20Vision-E4E4E7?style=flat-square&labelColor=18181B&logo=opencv&logoColor=white)
+![NumPy](https://img.shields.io/badge/NumPy-Grid%20Mapping-E4E4E7?style=flat-square&labelColor=18181B&logo=numpy&logoColor=white)
+![Simulator](https://img.shields.io/badge/Simulator-CoppeliaSim-E4E4E7?style=flat-square&labelColor=18181B)
 
-![Operation Sky Link Autonomous Navigation Demo](demo.gif)
+<img src="demo.gif" width="640" alt="Autonomous maze navigation preview showing CoppeliaSim, Hawk camera feed, and occupancy map" />
 
-## Challenge Constraints
-* **No Ground-Truth APIs:** `sim.getObjectPosition()` is not used anywhere.
-* **No Shared Global State:** All robot state is encapsulated locally inside `control_logic()` and its helper classes.
-* **Velocity-Only Control:** Both robots receive only velocity commands over the CoppeliaSim ZeroMQ Remote API (`send_mole_velocity`, `send_hawk_velocity`).
-* **Protected Template Integrity:** `get_camera_image()`, the velocity senders, and the simulator bootstrap block remain untouched.
+<sub>Sped-up 15 s preview (from a 2 min 14 s continuous run): startup calibration, live occupancy mapping, A* planning, and pure pursuit tracking.</sub>
 
-## System Architecture
-1. **Startup Calibration (`calibrate`, `find_heading`):** Moves the Hawk along X and Y and applies `cv2.phaseCorrelate()` with SVD to estimate separate pixel-to-meter Jacobians for wall tops (`jac_wall`), floor (`jac_floor`), and the rover marker (`jac_mark`). A short forward/backward nudge determines the Mole's initial heading.
-2. **Vision & Occupancy Mapping (`detect`, `WorldMap`):** Segments red wall tops, blue/green end-zone regions, and the yellow rover marker in HSV space, masks out a `36 px` radius around the Mole body so it is not mapped as a wall, and projects masks onto a `0.05 m` top-down grid via `cv2.warpAffine()`. Cells become walls only when hit at least twice and in over 50% of observations.
-3. **Path Planning (`choose_goal`, `plan_path`):** Runs optimistic bucket-queue A* on a downsampled `0.10 m` grid. A `cv2.distanceTransform()` clearance map enforces `HARD_CLEAR = 0.26 m` and applies a quadratic penalty (`1 + 10 * ramp²`) inside `SOFT_CLEAR = 0.55 m` to keep paths centered in corridors. Replanning uses commitment hysteresis (every 6 ticks, switching early only if the goal shifts less than `1.5 m`, with a full refresh every 18 ticks).
-4. **Control, Lookahead & Recovery (`pursue`, `HeadingEstimator`, `StuckMonitor`, `Robots`):**
-   * **Pure pursuit:** Tracks a `0.40 m` lookahead point at up to `0.48 m/s`, pivoting in place when heading error exceeds `0.55 rad`.
-   * **Heading fusion:** Integrates commanded angular velocity (`w * dt`) and corrects drift from visual marker motion over `0.12 m` straight segments.
-   * **Hawk forward lookahead:** Flies `0.80 m` ahead of the Mole along the active path so upcoming junctions and dead ends are mapped earlier while keeping the rover in frame.
-   * **Timing & recovery:** Clamps simulation `dt` to `0.25 s` against recording/lag spikes, triggers alternating `1.5 s` reverse-and-turn recovery (`-0.35 m/s`, `±0.9 rad/s`) if stalled for `1.0 s`, and stops upon entering the end zone more than `2.0 m` from start.
+## Hard Constraints
 
-## Repository Structure
+- **No ground-truth APIs** — `sim.getObjectPosition()` is not called anywhere.
+- **No shared global state** — state stays encapsulated inside `control_logic()` and its helper classes.
+- **Velocity-only actuation** — driven through `send_mole_velocity()` and `send_hawk_velocity()` over the ZeroMQ Remote API (`sim.setStepping(True)`).
+- **Local visual sensing only** — 512 × 512 downward camera feed on the Hawk; protected simulator bootstrap and I/O helpers remain untouched.
+
+## Navigation Pipeline
+
 ```text
-.
-├── mole and hawk.py    # Complete vision, mapping, planning, and control script
-├── requirements.txt    # Python dependencies
-├── demo.gif            # Sped-up preview of an autonomous maze run
-├── .gitignore          # Excludes local caches, scene files, raw videos, and debug images
-└── README.md
+  [1. Startup Calibration]   Hawk X/Y motion -> phaseCorrelate + SVD -> jac_wall, jac_floor, jac_mark
+             |               Mole fwd/back nudge -> initial heading
+             v
+  [2. Vision & Mapping]      HSV masks (red walls, end zone, yellow marker) -> 36 px rover mask
+             |               warpAffine -> 0.05 m occupancy grid (lock at >= 2 hits, > 50% ratio)
+             v
+  [3. Costmap & A*]          Downsample to 0.10 m -> distanceTransform clearance costmap
+             |               Optimistic bucket-queue A* with path-commitment hysteresis
+             v
+  [4. Control & Recovery]    Pure pursuit (0.40 m lookahead) + odometry/vision heading fusion
+                             Hawk leads 0.80 m ahead along path + alternating stall recovery
 ```
 
-## Tech Stack
-* **Simulator:** CoppeliaSim (ZeroMQ Remote API, lock-step mode via `sim.setStepping(True)`)
-* **Language & Libraries:** Python, OpenCV, NumPy
+## Module Breakdown & Key Parameters
 
-## How to Run
-1. Open the *Operation Sky Link* CoppeliaSim scene (not redistributed in this repository).
+| Subsystem | Components | Key Configuration |
+| :--- | :--- | :--- |
+| **Calibration** | `calibrate`, `find_heading` | Separate pixel-to-meter Jacobians for wall tops (`jac_wall`), floor (`jac_floor`), and marker (`jac_mark`) via `cv2.phaseCorrelate()` and SVD |
+| **Mapping** | `detect`, `WorldMap` | `0.05 m` grid resolution, `36 px` rover body mask, cell lock at `>= 2` hits and `> 50%` hit ratio |
+| **Planning** | `choose_goal`, `plan_path` | `0.10 m` planning grid, `HARD_CLEAR = 0.26 m`, `SOFT_CLEAR = 0.55 m`, penalty `1 + 10 * ramp²` |
+| **Replanning** | Path hysteresis | Replan every `6` ticks (early switch only if goal shifts `< 1.5 m`); full refresh every `18` ticks |
+| **Pure Pursuit** | `pursue`, `Robots` | `0.40 m` lookahead, max linear speed `0.48 m/s`, pivot in place when error `> 0.55 rad` |
+| **Heading Fusion** | `HeadingEstimator` | Integrates `w * dt` and corrects drift using visual marker displacement over `0.12 m` straight segments |
+| **Drone Lead** | Hawk lookahead | Tracks `0.80 m` ahead of the Mole along the active path to expose upcoming junctions early |
+| **Safety & Finish** | `StuckMonitor` | `dt` clamped to `0.25 s`; `1.5 s` alternating recovery (`-0.35 m/s`, `±0.9 rad/s`) after `1.0 s` stall; stops in end zone `> 2.0 m` from start |
+
+## Run Locally
+
+1. Open the *Operation Sky Link* scene in CoppeliaSim *(scene file is not redistributed here)*.
 2. Install dependencies:
    ```bash
    pip install -r requirements.txt
    ```
-3. Run the controller:
+3. Launch the controller:
    ```bash
    python "mole and hawk.py"
    ```
+
+<details>
+<summary><strong>Design Notes & Trade-offs</strong></summary>
+
+A reactive right-hand wall follower operates entirely in pixel space and avoids dead-reckoning drift, which works cleanly on simply-connected mazes. This implementation instead commits to a full metric navigation stack—camera Jacobian calibration, occupancy mapping, clearance-weighted A*, and pure pursuit—to handle disconnected walls/loops and compute shortest low-cost routes, trading off higher sensitivity to odometry drift and replanning tuning.
+
+</details>
+
+<details>
+<summary><strong>Repository Files</strong></summary>
+
+```text
+.
+├── mole and hawk.py    # Vision, calibration, mapping, A* planning, and control
+├── requirements.txt    # coppeliasim-zmqremoteapi-client, numpy, opencv-python
+├── demo.gif            # 640×344 sped-up run preview
+├── .gitignore          # Ignores caches, .ttt scenes, raw videos, calibration_debug.png
+└── README.md
+```
+
+</details>
+
+---
+
+**Hitesh Rajpurohit** &middot; Robotics & Automation, VTU
